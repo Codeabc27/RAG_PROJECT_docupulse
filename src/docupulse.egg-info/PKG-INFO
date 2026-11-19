@@ -1,0 +1,68 @@
+Metadata-Version: 2.4
+Name: docupulse
+Version: 0.2.0
+Summary: Enterprise AI Document Intelligence & Advanced RAG Platform
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.32.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: pydantic-settings>=2.6.0
+Requires-Dist: google-genai>=1.0.0
+Requires-Dist: python-multipart>=0.0.12
+Requires-Dist: pypdf>=5.0.0
+Requires-Dist: sqlalchemy[asyncio]>=2.0.36
+Requires-Dist: aiosqlite>=0.20.0
+Requires-Dist: asyncpg>=0.30.0
+Requires-Dist: alembic>=1.14.0
+Requires-Dist: pyjwt>=2.9.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.3.0; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.24.0; extra == "dev"
+Requires-Dist: httpx>=0.27.0; extra == "dev"
+Requires-Dist: mypy>=1.13.0; extra == "dev"
+Requires-Dist: ruff>=0.8.0; extra == "dev"
+
+# DocuPulse — Enterprise AI Document Intelligence & Advanced RAG
+
+DocuPulse is a production-ready, tenant-isolated **Advanced RAG** platform for compliance auditing and evidence-grounded Q&A over PDF, Markdown, and plain-text documents.
+
+## Architecture Highlights
+- **Layered Modular Monolith:** Thin FastAPI routes -> `DocumentService` -> `Repositories` (`User`, `Document`, `Chunk`, `QaMessage`) -> Async SQLAlchemy (SQLite for local dev/tests, PostgreSQL + `pgvector` for production).
+- **Advanced RAG Pipeline:**
+  - **Page- & Section-Aware Chunking** (`services/chunker.py`) with overlap and zero silent 100k truncation.
+  - **Batch Embeddings** (`services/embeddings.py`) via Google Gemini `text-embedding-004`.
+  - **Hybrid Search + Reciprocal Rank Fusion (RRF)** (`repositories/chunk_repo.py` + `services/retrieval.py`) combining dense cosine similarity and BM25-style keyword scoring, plus **neighbor-chunk context expansion**.
+  - **Map-Reduce Long-Document Auditing & Programmatic Citation Verification** (`services/llm.py`) flagging any unverified quotes.
+- **Security:** PBKDF2-HMAC-SHA256 password hashing, HS256 JWT tenant isolation, sliding-window rate limiting, PDF magic-byte & page-limit validation, prompt-boundary escaping, and security response headers.
+
+## Quick Start (Local Development)
+
+### 1. Backend
+```bash
+cp .env.example .env
+# Add your GEMINI_API_KEY in .env
+uv sync --dev
+uv run alembic upgrade head
+uv run python main.py
+```
+
+### 2. Frontend
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+### 3. Tests & RAG Evaluation
+```bash
+uv run pytest -v
+uv run python -m tests.eval.run_rag_eval
+```
+
+## Production Deployment (Docker Compose)
+```bash
+# Set SECRET_KEY and GEMINI_API_KEY in .env
+docker compose up --build -d
+```
+Nginx serves the built React SPA on port `80` and proxies `/api/*` to FastAPI backed by `pgvector/pgvector:pg16`.
