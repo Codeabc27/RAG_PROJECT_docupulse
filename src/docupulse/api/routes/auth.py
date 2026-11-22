@@ -19,6 +19,7 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 
 def _to_profile(user: UserRecord) -> UserProfile:
+    """Convert an internal `UserRecord` ORM row into a safe public `UserProfile`."""
     return UserProfile(
         id=user.id,
         email=user.email,
@@ -37,8 +38,10 @@ async def register(
     settings: Settings = Depends(get_settings),
     session: AsyncSession = Depends(get_db_session),
 ) -> TokenResponse:
-    """Register a new user account and return a JWT access token."""
+    """Register a new user account and return a signed JWT access token."""
     repo = UserRepository(session)
+
+    # Prevent duplicate accounts for the same email address.
     existing = await repo.get_by_email(payload.email)
     if existing is not None:
         raise ConflictError("An account with this email already exists.")
@@ -65,9 +68,12 @@ async def login(
     settings: Settings = Depends(get_settings),
     session: AsyncSession = Depends(get_db_session),
 ) -> TokenResponse:
-    """Authenticate with email and password and return a JWT access token."""
+    """Authenticate with email and password and return a signed JWT access token."""
     repo = UserRepository(session)
     user = await repo.get_by_email(payload.email)
+
+    # Return the same generic error whether email or password is wrong to avoid
+    # leaking which emails are registered.
     if user is None or not verify_password(payload.password, user.hashed_password):
         raise AuthenticationError("Invalid email or password.")
 
@@ -81,5 +87,5 @@ async def login(
 
 @router.get("/me", response_model=UserProfile)
 async def get_me(current_user: UserRecord = Depends(get_current_user)) -> UserProfile:
-    """Return the currently authenticated user profile."""
+    """Return the currently authenticated user's profile."""
     return _to_profile(current_user)

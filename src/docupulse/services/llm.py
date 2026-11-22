@@ -1,15 +1,14 @@
-import asyncio
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, TypeVar
 
 from google import genai
-from google.genai import errors, types
-from pydantic import ValidationError
+from google.genai import types
+from pydantic import BaseModel, ValidationError
 
 from docupulse.core.config import Settings
-from docupulse.core.exceptions import AIServiceError, AIServiceTimeoutError
+from docupulse.core.exceptions import AIServiceError
 from docupulse.core.security import sanitize_user_question
 from docupulse.models.chunk import DocumentChunkRecord
 from docupulse.schemas.audit import (
@@ -23,8 +22,10 @@ from docupulse.schemas.audit import (
     TokenUsageMetrics,
 )
 from docupulse.schemas.document import DocumentChunkInput, IngestedDocument
+from docupulse.services.retry import retry_gemini_call
 
 logger = logging.getLogger("docupulse.llm")
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 AUDITOR_SYSTEM_INSTRUCTION = """
 You are DocuPulse, an expert enterprise document auditor and compliance analyst.
@@ -54,24 +55,58 @@ SECURITY & GROUNDING RULES (HIGHEST PRIORITY):
    document does not provide that information.
 """.strip()
 
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 _WS_RE = re.compile(r"\s+")
 
 
 def _normalize_for_match(text: str) -> str:
+    """Collapse whitespace and lowercase text for resilient quote matching."""
     return _WS_RE.sub(" ", text).strip().lower()
 
 
 def verify_quote_in_text(quote: str, source_text: str) -> bool:
-    """Programmatically check whether a quote appears in source_text (whitespace-normalized)."""
+    """Check whether `quote` actually appears in `source_text` (ignoring extra whitespace).
+
+    WHY: LLMs occasionally paraphrase or hallucinate quotes. Checking every
+    returned quote against the original text lets us flag unverified claims.
+    """
     norm_quote = _normalize_for_match(quote)
     if len(norm_quote) < 4:
         return False
     return norm_quote in _normalize_for_match(source_text)
 
 
+def _build_audit_batches(
+    chunks: list[DocumentChunkInput], batch_char_limit: int
+) -> list[str]:
+    """Group chunks into character-bounded batches for map-reduce auditing."""
+    batches: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for chunk in chunks:
+        block = f"[Page {chunk.page_number}] {chunk.content}"
+        if current and current_len + len(block) > batch_char_limit:
+            batches.append("\n\n".join(current))
+            current = [block]
+            current_len = len(block)
+        else:
+            current.append(block)
+            current_len += len(block)
+
+    if current:
+        batches.append("\n\n".join(current))
+    return batches
+
+
 class GeminiAuditService:
-    """Modular wrapper around the official google-genai SDK for audits and RAG Q&A."""
+    """Wrapper around the `google-genai` SDK for structured audits and RAG Q&A.
+
+    WHAT: Calls Gemini with strict JSON schemas (`DocumentAuditReport` and
+    `GroundedAnswer`), handles map-reduce batching for huge documents, and
+    verifies every returned quote against the source text.
+    CONNECTION: Instantiated once at startup in `main.py` and invoked by
+    `DocumentService` (`services/document_service.py`).
+    """
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
@@ -80,6 +115,7 @@ class GeminiAuditService:
         )
 
     def _extract_usage(self, response: Any, latency_ms: float) -> TokenUsageMetrics:
+        """Read token counts from Gemini's `usage_metadata` for cost/latency tracking."""
         usage_meta = getattr(response, "usage_metadata", None)
         prompt_tokens = getattr(usage_meta, "prompt_token_count", 0) or 0
         candidates_tokens = getattr(usage_meta, "candidates_token_count", 0) or 0
@@ -94,13 +130,25 @@ class GeminiAuditService:
             latency_ms=latency_ms,
         )
 
+    def _parse_json_response(self, response: Any, schema: type[SchemaT]) -> SchemaT:
+        """Validate Gemini's JSON text output against a Pydantic schema."""
+        if not getattr(response, "text", None):
+            raise AIServiceError("AI model returned an empty response.")
+        try:
+            return schema.model_validate_json(response.text)
+        except (ValidationError, ValueError) as exc:
+            logger.error("Failed to parse Gemini %s JSON: %s", schema.__name__, exc)
+            raise AIServiceError(
+                "AI model returned an invalid structured response."
+            ) from exc
+
     async def analyze_document(
         self,
         document: IngestedDocument,
         chunks: list[DocumentChunkInput] | None = None,
         max_retries: int = 2,
     ) -> AuditAnalysisResponse:
-        """Analyze a document directly or via map-reduce batching for large documents."""
+        """Audit a document directly or via map-reduce batching if it exceeds the threshold."""
         threshold = self._settings.direct_audit_char_threshold
         if chunks and document.char_count > threshold:
             return await self._map_reduce_audit(document, chunks, max_retries=max_retries)
@@ -120,7 +168,7 @@ class GeminiAuditService:
         )
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
-        report = self._parse_audit_report(response)
+        report = self._parse_json_response(response, DocumentAuditReport)
         report = self._verify_report_quotes(report, document.sanitized_text)
         usage = self._extract_usage(response, latency_ms)
 
@@ -148,29 +196,23 @@ class GeminiAuditService:
         chunks: list[DocumentChunkInput],
         max_retries: int,
     ) -> AuditAnalysisResponse:
-        """Audit large documents in section batches, then synthesize a unified report."""
+        """Audit large documents in section batches, then synthesize one unified report.
+
+        HOW:
+        - Map phase: Group chunks into batches under `direct_audit_char_threshold`
+          and generate a partial `DocumentAuditReport` for each batch.
+        - Reduce phase: Ask Gemini to merge and deduplicate the partial reports
+          into a final report, then verify all quotes against the full text.
+        """
         config = types.GenerateContentConfig(
             system_instruction=AUDITOR_SYSTEM_INSTRUCTION,
             temperature=0.1,
             response_mime_type="application/json",
             response_schema=DocumentAuditReport,
         )
-        batch_char_limit = self._settings.direct_audit_char_threshold
-        batches: list[str] = []
-        current: list[str] = []
-        current_len = 0
-
-        for chunk in chunks:
-            block = f"[Page {chunk.page_number}] {chunk.content}"
-            if current and current_len + len(block) > batch_char_limit:
-                batches.append("\n\n".join(current))
-                current = [block]
-                current_len = len(block)
-            else:
-                current.append(block)
-                current_len += len(block)
-        if current:
-            batches.append("\n\n".join(current))
+        batches = _build_audit_batches(
+            chunks, self._settings.direct_audit_char_threshold
+        )
 
         start_time = time.perf_counter()
         prompt_tokens = 0
@@ -185,12 +227,13 @@ class GeminiAuditService:
             resp = await self._generate_with_retry(
                 contents=wrapped, config=config, max_retries=max_retries
             )
-            partial_reports.append(self._parse_audit_report(resp))
-            u = self._extract_usage(resp, 0.0)
-            prompt_tokens += u.prompt_tokens
-            candidates_tokens += u.candidates_tokens
+            partial_reports.append(
+                self._parse_json_response(resp, DocumentAuditReport)
+            )
+            batch_usage = self._extract_usage(resp, 0.0)
+            prompt_tokens += batch_usage.prompt_tokens
+            candidates_tokens += batch_usage.candidates_tokens
 
-        # Reduce step: synthesize partial reports
         synthesis_payload = "\n\n".join(
             f"Batch {i}: {rep.model_dump_json()}"
             for i, rep in enumerate(partial_reports, start=1)
@@ -203,11 +246,12 @@ class GeminiAuditService:
             config=config,
             max_retries=max_retries,
         )
-        final_report = self._parse_audit_report(synth_resp)
+        final_report = self._parse_json_response(synth_resp, DocumentAuditReport)
         final_report = self._verify_report_quotes(final_report, document.sanitized_text)
-        u_final = self._extract_usage(synth_resp, 0.0)
-        prompt_tokens += u_final.prompt_tokens
-        candidates_tokens += u_final.candidates_tokens
+
+        synth_usage = self._extract_usage(synth_resp, 0.0)
+        prompt_tokens += synth_usage.prompt_tokens
+        candidates_tokens += synth_usage.candidates_tokens
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         return AuditAnalysisResponse(
@@ -226,20 +270,10 @@ class GeminiAuditService:
             ),
         )
 
-    def _parse_audit_report(self, response: Any) -> DocumentAuditReport:
-        if not getattr(response, "text", None):
-            raise AIServiceError("AI model returned an empty response.")
-        try:
-            return DocumentAuditReport.model_validate_json(response.text)
-        except (ValidationError, ValueError) as exc:
-            logger.error("Failed to parse Gemini audit JSON: %s", exc)
-            raise AIServiceError(
-                "AI model returned an invalid structured response."
-            ) from exc
-
     def _verify_report_quotes(
         self, report: DocumentAuditReport, source_text: str
     ) -> DocumentAuditReport:
+        """Mark each risk flag's `verified` boolean by checking its quote in `source_text`."""
         verified_flags = [
             RiskFlag(
                 severity=flag.severity,
@@ -258,58 +292,45 @@ class GeminiAuditService:
         config: types.GenerateContentConfig,
         max_retries: int,
     ) -> Any:
-        """Execute async Gemini generation with timeouts and exponential backoff."""
-        timeout_seconds = self._settings.gemini_timeout_seconds
-        for attempt in range(max_retries + 1):
-            try:
-                return await asyncio.wait_for(
-                    self._client.aio.models.generate_content(
-                        model=self._settings.gemini_model,
-                        contents=contents,
-                        config=config,
-                    ),
-                    timeout=timeout_seconds,
-                )
-            except TimeoutError as exc:
-                if attempt == max_retries:
-                    logger.error(
-                        "Gemini API request timed out after %.1fs (attempt=%d)",
-                        timeout_seconds,
-                        attempt + 1,
-                    )
-                    raise AIServiceTimeoutError(
-                        "Upstream AI service timed out."
-                    ) from exc
+        """Call Gemini's async `generate_content` with timeout and exponential backoff."""
+        return await retry_gemini_call(
+            lambda: self._client.aio.models.generate_content(
+                model=self._settings.gemini_model,
+                contents=contents,
+                config=config,
+            ),
+            timeout_seconds=self._settings.gemini_timeout_seconds,
+            max_retries=max_retries,
+            logger=logger,
+            service_label="Upstream AI service",
+        )
 
-                backoff_seconds = 1.5 * (2**attempt)
-                logger.warning(
-                    "Gemini request timed out after %.1fs. Retrying in %.1fs...",
-                    timeout_seconds,
-                    backoff_seconds,
+    def _match_citations_to_chunks(
+        self,
+        quotes: list[str],
+        expanded_chunks: list[DocumentChunkRecord],
+    ) -> list[RagCitation]:
+        """Verify each LLM citation quote and link it to its source page and chunk."""
+        verified_citations: list[RagCitation] = []
+        for quote in quotes:
+            matched_chunk = next(
+                (
+                    chunk
+                    for chunk in expanded_chunks
+                    if verify_quote_in_text(quote, chunk.content)
+                ),
+                None,
+            )
+            verified_citations.append(
+                RagCitation(
+                    quote=quote,
+                    page_number=matched_chunk.page_number if matched_chunk else 1,
+                    section_title=matched_chunk.section_title if matched_chunk else "",
+                    chunk_id=matched_chunk.id if matched_chunk else "",
+                    verified=matched_chunk is not None,
                 )
-                await asyncio.sleep(backoff_seconds)
-            except errors.APIError as exc:
-                is_retryable = exc.code in _RETRYABLE_STATUS_CODES
-                if not is_retryable or attempt == max_retries:
-                    logger.error(
-                        "Gemini API failure (code=%s, attempt=%d): %s",
-                        exc.code,
-                        attempt + 1,
-                        exc.message,
-                    )
-                    raise AIServiceError(
-                        f"Upstream AI service error (status {exc.code})."
-                    ) from exc
-
-                backoff_seconds = 1.5 * (2**attempt)
-                logger.warning(
-                    "Transient Gemini error (code=%s). Retrying in %.1fs...",
-                    exc.code,
-                    backoff_seconds,
-                )
-                await asyncio.sleep(backoff_seconds)
-
-        raise AIServiceError("Upstream AI service failed after retries.")
+            )
+        return verified_citations
 
     async def answer_rag_question(
         self,
@@ -321,7 +342,7 @@ class GeminiAuditService:
         question: str,
         max_retries: int = 2,
     ) -> DocumentQuestionResponse:
-        """Answer a user question using only retrieved RAG chunks and verify citations."""
+        """Answer a user question strictly from retrieved chunks and verify citations."""
         safe_question = sanitize_user_question(question)
         prompt = f"{prompt_context}\n\n<user_question>\n{safe_question}\n</user_question>"
 
@@ -340,34 +361,10 @@ class GeminiAuditService:
         )
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
-        if not getattr(response, "text", None):
-            raise AIServiceError("AI model returned an empty response.")
-
-        try:
-            grounded = GroundedAnswer.model_validate_json(response.text)
-        except (ValidationError, ValueError) as exc:
-            logger.error("Failed to parse Gemini Q&A JSON: %s", exc)
-            raise AIServiceError(
-                "AI model returned an invalid structured response."
-            ) from exc
-
-        verified_citations: list[RagCitation] = []
-        for quote in grounded.citations:
-            matched_chunk: DocumentChunkRecord | None = None
-            for chunk in expanded_chunks:
-                if verify_quote_in_text(quote, chunk.content):
-                    matched_chunk = chunk
-                    break
-            verified_citations.append(
-                RagCitation(
-                    quote=quote,
-                    page_number=matched_chunk.page_number if matched_chunk else 1,
-                    section_title=matched_chunk.section_title if matched_chunk else "",
-                    chunk_id=matched_chunk.id if matched_chunk else "",
-                    verified=matched_chunk is not None,
-                )
-            )
-
+        grounded = self._parse_json_response(response, GroundedAnswer)
+        verified_citations = self._match_citations_to_chunks(
+            grounded.citations, expanded_chunks
+        )
         usage = self._extract_usage(response, latency_ms)
 
         logger.info(

@@ -8,7 +8,17 @@ from docupulse.core.database import Base
 
 
 class DocumentRecord(Base):
-    """Persisted document metadata, ownership, and structured audit report."""
+    """Persisted document metadata, ownership, and structured audit report.
+
+    WHAT: Maps to the `documents` table. Stores the sanitized document text,
+    the full JSON audit report, and summary metrics (page/chunk/risk counts)
+    for fast history listing without parsing JSON on every list query.
+    WHY: `ondelete="CASCADE"` on `owner_id` ensures deleting a user removes all
+    of their documents, and composite index `ix_documents_owner_created_id`
+    keeps paginated history queries fast.
+    CONNECTION: Managed by `DocumentRepository` (`repositories/document_repo.py`)
+    and parent to `DocumentChunkRecord` and `QaMessageRecord`.
+    """
 
     __tablename__ = "documents"
     __table_args__ = (

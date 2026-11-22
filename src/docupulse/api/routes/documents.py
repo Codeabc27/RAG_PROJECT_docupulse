@@ -1,3 +1,11 @@
+"""HTTP route handlers for document auditing, history, RAG Q&A, and export.
+
+WHAT: Exposes the `/api/v1/documents/*` endpoints.
+WHY: Routes stay thin—they validate HTTP inputs, enforce authentication and
+rate limits via `Depends(...)`, and delegate all business logic to `DocumentService`.
+CONNECTION: Registered in `src/docupulse/main.py` under `/api/v1`.
+"""
+
 from fastapi import APIRouter, Depends, File, Query, UploadFile, status
 from fastapi.responses import Response
 
@@ -41,7 +49,9 @@ async def audit_document(
 async def list_documents(
     skip: int = Query(default=0, ge=0, description="Number of records to skip"),
     limit: int = Query(default=20, ge=1, le=100, description="Max records to return"),
-    q: str | None = Query(default=None, max_length=120, description="Search filename or type"),
+    q: str | None = Query(
+        default=None, max_length=120, description="Search filename or type"
+    ),
     document_type: str | None = Query(default=None, max_length=120),
     current_user: UserRecord = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -98,15 +108,16 @@ async def export_document_report(
     current_user: UserRecord = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
 ) -> Response:
-    """Export an audit report as downloadable Markdown or JSON."""
+    """Export an audit report as a downloadable Markdown or JSON file."""
     if format == "json":
         doc = await service.get_document(document_id, owner_id=current_user.id)
-        safe_name = doc.filename.rsplit(".", 1)[0] + "_audit.json"
+        safe_name = DocumentService.build_export_filename(doc.filename, "json")
         return Response(
             content=doc.model_dump_json(indent=2),
             media_type="application/json",
             headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
         )
+
     safe_name, md_content = await service.export_document_markdown(
         document_id, owner_id=current_user.id
     )

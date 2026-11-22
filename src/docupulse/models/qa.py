@@ -8,7 +8,14 @@ from docupulse.core.database import Base
 
 
 class QaMessageRecord(Base):
-    """Persisted grounded Q&A exchange linked to a document and user."""
+    """Persisted grounded Q&A exchange linked to a document and user.
+
+    WHAT: Maps to the `qa_messages` table, storing the user's question, AI
+    answer, verified citations, and retrieved chunk summaries for auditability.
+    WHY: Persisting Q&A turns lets users revisit past questions and inspect
+    which chunks the RAG pipeline retrieved without re-running Gemini.
+    CONNECTION: Written and queried via `QaRepository` (`repositories/qa_repo.py`).
+    """
 
     __tablename__ = "qa_messages"
     __table_args__ = (

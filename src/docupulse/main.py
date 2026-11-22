@@ -1,3 +1,10 @@
+"""FastAPI application factory, lifecycle hooks, middleware, and error handlers.
+
+WHAT: Wires together configuration, logging, AI clients, database startup/shutdown,
+CORS, security headers, global exception handlers, and API routers.
+CONNECTION: Imported by the root `main.py` (`uvicorn.run("docupulse.main:app", ...)`).
+"""
+
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -7,6 +14,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.middleware.cors import CORSMiddleware
 
+# Import all ORM models before `init_db()` runs so `Base.metadata.create_all`
+# registers every table in SQLAlchemy's metadata registry.
 import docupulse.models.chunk  # noqa: F401
 import docupulse.models.document  # noqa: F401
 import docupulse.models.qa  # noqa: F401
@@ -25,7 +34,7 @@ logger = logging.getLogger("docupulse")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Manage startup initialization, AI clients, and graceful shutdown."""
+    """Manage startup initialization (AI clients, DB tables) and clean shutdown."""
     settings = get_settings()
     configure_logging(settings.environment)
     logger.info(
@@ -34,6 +43,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.environment,
         settings.gemini_model,
     )
+
+    # Store single shared instances on `app.state` so HTTP connections and
+    # rate-limiter buckets persist across requests.
     app.state.audit_service = GeminiAuditService(settings=settings)
     app.state.embedding_service = GeminiEmbeddingService(settings=settings)
     app.state.rate_limiter = SlidingWindowRateLimiter(
@@ -54,6 +66,7 @@ def create_app() -> FastAPI:
         description="Enterprise AI Document Intelligence & Advanced RAG API",
         lifespan=lifespan,
     )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
@@ -67,6 +80,7 @@ def create_app() -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
+        """Attach a `request_id` for log tracing and add defensive HTTP headers."""
         req_id = request.headers.get("X-Request-ID") or str(uuid4())
         token = request_id_ctx.set(req_id)
         try:
@@ -84,6 +98,7 @@ def create_app() -> FastAPI:
     async def domain_exception_handler(
         request: Request, exc: DocuPulseError
     ) -> JSONResponse:
+        """Translate domain exceptions into structured JSON error responses."""
         headers = {"Retry-After": "60"} if exc.status_code == 429 else None
         return JSONResponse(
             status_code=exc.status_code,
@@ -95,6 +110,7 @@ def create_app() -> FastAPI:
     async def unhandled_exception_handler(
         request: Request, exc: Exception
     ) -> JSONResponse:
+        """Log unexpected crashes and return a safe 500 without leaking internals."""
         logger.exception(
             "Unhandled error on %s %s",
             request.method,

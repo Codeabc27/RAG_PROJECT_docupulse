@@ -1,3 +1,11 @@
+/**
+ * Authenticated HTTP client for the DocuPulse FastAPI backend.
+ *
+ * WHAT: Wraps `fetch()` with request timeouts, automatic JWT Bearer headers,
+ * consistent JSON error parsing, and authenticated file downloads.
+ * CONNECTION: Imported by `App.jsx`.
+ */
+
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/+$/, '')
 const DEFAULT_TIMEOUT_MS = 185_000
 const PROXY_ERROR_STATUSES = new Set([500, 502, 504])
@@ -15,6 +23,9 @@ export function setStoredToken(token) {
   }
 }
 
+/**
+ * Run `fetch()` with an AbortController timeout so hung AI calls fail cleanly.
+ */
 async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -40,6 +51,9 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_M
   }
 }
 
+/**
+ * Parse JSON responses and convert FastAPI error payloads into readable Errors.
+ */
 async function handleResponse(response) {
   if (response.status === 204) return null
 
@@ -74,6 +88,9 @@ async function handleResponse(response) {
   return data
 }
 
+/**
+ * Send an authenticated API request with automatic Bearer token injection.
+ */
 async function request(path, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const token = getStoredToken()
   const headers = new Headers(options.headers || {})
@@ -123,8 +140,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
     }),
-  exportDocumentUrl: (documentId, format = 'markdown') =>
-    `${BASE_URL}/documents/${encodeURIComponent(documentId)}/export?format=${format}`,
+  // Uses fetch() + Blob instead of a direct <a href> so the Authorization header is sent.
   downloadReport: async (documentId, format = 'markdown', filename = 'audit') => {
     const token = getStoredToken()
     const res = await fetchWithTimeout(

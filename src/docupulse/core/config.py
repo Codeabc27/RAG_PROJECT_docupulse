@@ -5,7 +5,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application configuration loaded from environment variables."""
+    """Application configuration loaded from environment variables and `.env`.
+
+    WHAT: Defines all runtime settings (auth secrets, Gemini AI models, RAG
+    chunking limits, database URL, and CORS origins) with strict validation.
+    WHY: Centralizing configuration prevents hardcoded secrets and catches
+    invalid values (like missing API keys or unsafe production defaults) at
+    startup instead of failing mid-request.
+    CONNECTION: Imported by `main.py`, `core/database.py`, `api/dependencies.py`,
+    and service classes via `get_settings()`.
+    """
 
     app_name: str = "DocuPulse"
     environment: str = Field(
@@ -13,6 +22,7 @@ class Settings(BaseSettings):
     )
 
     # Security & Authentication
+    # SecretStr masks the value in logs and tracebacks unless `.get_secret_value()` is called.
     secret_key: SecretStr = Field(
         default=SecretStr("dev-only-insecure-secret-change-in-production")
     )
@@ -27,6 +37,7 @@ class Settings(BaseSettings):
     gemini_timeout_seconds: float = Field(default=60.0, ge=1.0, le=300.0)
 
     # Ingestion & RAG Pipeline
+    # These bounds protect memory and LLM context windows from oversized uploads.
     max_upload_size_mb: int = Field(default=10, ge=1, le=50)
     max_pdf_pages: int = Field(default=200, ge=1, le=2000)
     chunk_size_chars: int = Field(default=2000, ge=300, le=8000)
@@ -52,7 +63,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
-        """Reject insecure default secret_key outside local development."""
+        """Reject the insecure fallback secret key outside local development.
+
+        WHY: Anyone reading the source code knows the dev fallback string; using
+        it in staging or production would allow attackers to forge JWT tokens.
+        """
         if (
             self.environment in {"staging", "production"}
             and self.secret_key.get_secret_value()
@@ -66,5 +81,5 @@ class Settings(BaseSettings):
 
 @lru_cache
 def get_settings() -> Settings:
-    """Return a cached Settings instance so .env is only read once."""
+    """Return a cached Settings instance so `.env` is only parsed once."""
     return Settings()  # type: ignore[call-arg]

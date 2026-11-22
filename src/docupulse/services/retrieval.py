@@ -17,7 +17,18 @@ class RetrievedContext:
 
 
 class HybridRetrievalService:
-    """Executes hybrid (vector + keyword RRF) retrieval with neighbor expansion."""
+    """Executes hybrid (vector + keyword RRF) retrieval with neighbor expansion.
+
+    WHAT: Turns a user question into an XML `<retrieved_context>` block
+    containing the most relevant document chunks and their immediate neighbors.
+    HOW:
+    1. Embeds the question into a vector.
+    2. Runs `ChunkRepository.hybrid_search()` (semantic + BM25 RRF).
+    3. Expands the top 3 hits by fetching `chunk_index - 1` and `chunk_index + 1`
+       so answers aren't lost across chunk boundaries.
+    CONNECTION: Called by `DocumentService.ask_rag_question()`, and its output
+    is passed to `GeminiAuditService.answer_rag_question()`.
+    """
 
     def __init__(
         self,
@@ -34,6 +45,7 @@ class HybridRetrievalService:
         top_k: int = 5,
         expand_neighbors: bool = True,
     ) -> RetrievedContext:
+        """Retrieve top-K ranked chunks and optionally expand surrounding neighbors."""
         query_embedding = await self._embeddings.embed_query(question)
         ranked = await self._chunk_repo.hybrid_search(
             document_id=document_id,
@@ -51,6 +63,8 @@ class HybridRetrievalService:
             )
 
         if expand_neighbors:
+            # Expand the top 3 hits with +/- 1 neighbor chunks so split clauses
+            # or multi-sentence answers stay intact in the LLM context.
             needed_indices: set[int] = set()
             for chunk, _ in ranked[:3]:
                 needed_indices.update(

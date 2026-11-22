@@ -1,31 +1,38 @@
-import asyncio
 import logging
 from typing import Any, Protocol
 
 from google import genai
-from google.genai import errors
 
 from docupulse.core.config import Settings
-from docupulse.core.exceptions import AIServiceError, AIServiceTimeoutError
+from docupulse.services.retry import retry_gemini_call
 
 logger = logging.getLogger("docupulse.embeddings")
-_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 
 class EmbeddingProvider(Protocol):
-    """Port for generating dense vector embeddings."""
+    """Port (interface) for generating dense vector embeddings.
+
+    WHY: Using a `Protocol` lets tests swap in a fast `FakeEmbeddingService`
+    without calling the live Google Gemini API.
+    """
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Generate an embedding vector for each text in `texts`."""
         ...
 
     async def embed_query(self, query: str) -> list[float]:
-        """Generate an embedding vector for a search query."""
+        """Generate an embedding vector for a single search query."""
         ...
 
 
 class GeminiEmbeddingService:
-    """Batch embedding service backed by Google Gemini embeddings."""
+    """Batch embedding service backed by Google Gemini (`gemini-embedding-001`).
+
+    WHAT: Converts document chunks and user questions into numeric vectors
+    so `ChunkRepository.hybrid_search()` can measure semantic similarity.
+    CONNECTION: Instantiated once at startup in `main.py` and injected into
+    `DocumentService` and `HybridRetrievalService`.
+    """
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self._settings = settings
@@ -36,6 +43,7 @@ class GeminiEmbeddingService:
     async def embed_texts(
         self, texts: list[str], batch_size: int = 20, max_retries: int = 2
     ) -> list[list[float]]:
+        """Embed a list of texts in batches to stay within API payload limits."""
         if not texts:
             return []
 
@@ -47,36 +55,23 @@ class GeminiEmbeddingService:
         return vectors
 
     async def embed_query(self, query: str) -> list[float]:
+        """Embed a single user question for vector similarity search."""
         vectors = await self.embed_texts([query])
         return vectors[0] if vectors else []
 
     async def _embed_batch(
         self, batch: list[str], max_retries: int
     ) -> list[list[float]]:
-        timeout_seconds = self._settings.gemini_timeout_seconds
-        for attempt in range(max_retries + 1):
-            try:
-                response = await asyncio.wait_for(
-                    self._client.aio.models.embed_content(
-                        model=self._settings.gemini_embedding_model,
-                        contents=batch,
-                    ),
-                    timeout=timeout_seconds,
-                )
-                embeddings = getattr(response, "embeddings", None) or []
-                return [list(getattr(item, "values", [])) for item in embeddings]
-            except TimeoutError as exc:
-                if attempt == max_retries:
-                    raise AIServiceTimeoutError(
-                        "Embedding service request timed out."
-                    ) from exc
-                await asyncio.sleep(1.5 * (2**attempt))
-            except errors.APIError as exc:
-                if exc.code not in _RETRYABLE_STATUS_CODES or attempt == max_retries:
-                    logger.error("Gemini embedding error (code=%s): %s", exc.code, exc.message)
-                    raise AIServiceError(
-                        f"Upstream embedding service error (status {exc.code})."
-                    ) from exc
-                await asyncio.sleep(1.5 * (2**attempt))
-
-        raise AIServiceError("Embedding service failed after retries.")
+        """Send one batch of texts to Gemini with timeout and retry handling."""
+        response = await retry_gemini_call(
+            lambda: self._client.aio.models.embed_content(
+                model=self._settings.gemini_embedding_model,
+                contents=batch,
+            ),
+            timeout_seconds=self._settings.gemini_timeout_seconds,
+            max_retries=max_retries,
+            logger=logger,
+            service_label="Embedding service",
+        )
+        embeddings = getattr(response, "embeddings", None) or []
+        return [list(getattr(item, "values", [])) for item in embeddings]

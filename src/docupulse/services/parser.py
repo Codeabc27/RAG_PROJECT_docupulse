@@ -15,7 +15,7 @@ from docupulse.core.security import sanitize_document_text, wrap_untrusted_docum
 from docupulse.schemas.document import DocumentPage, IngestedDocument
 
 ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"}
-_READ_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+_READ_CHUNK_BYTES = 1024 * 1024  # Read uploads in 1 MiB chunks to bound memory usage.
 _PDF_MAGIC = b"%PDF-"
 
 
@@ -24,7 +24,16 @@ async def extract_and_sanitize_upload(
     max_size_mb: int,
     max_pdf_pages: int = 200,
 ) -> IngestedDocument:
-    """Validate an uploaded file (extension + magic bytes), extract pages, and sanitize."""
+    """Validate an uploaded file, extract page text, and sanitize it for LLM use.
+
+    WHAT: Checks file extension, enforces max upload size while streaming,
+    verifies PDF magic bytes, extracts text page-by-page, and wraps the result
+    in `<untrusted_document>` tags.
+    WHY: Never trust client-supplied filenames or `Content-Type` headers—an
+    attacker could upload a 500 MB file or rename an executable to `.pdf`.
+    CONNECTION: First step in `DocumentService.audit_and_index_document()`.
+    """
+    # Strip any directory path components (e.g., "../../etc/passwd" -> "passwd").
     raw_name = file.filename or "unknown"
     filename = Path(raw_name).name or "unknown"
     extension = Path(filename).suffix.lower()
@@ -34,26 +43,17 @@ async def extract_and_sanitize_upload(
             f"Unsupported file type '{extension}'. Allowed: {sorted(ALLOWED_EXTENSIONS)}"
         )
 
-    max_bytes = max_size_mb * 1024 * 1024
-    chunks: list[bytes] = []
-    total_read = 0
-    while chunk := await file.read(_READ_CHUNK_BYTES):
-        total_read += len(chunk)
-        if total_read > max_bytes:
-            raise PayloadTooLargeError(
-                f"File exceeds maximum allowed size of {max_size_mb} MB."
-            )
-        chunks.append(chunk)
-
-    raw_bytes = b"".join(chunks)
+    raw_bytes = await _read_upload_bounded(file, max_size_mb)
     if not raw_bytes:
         raise DocumentParseError("Uploaded file is empty.")
 
     if extension == ".pdf":
+        # Verify the file actually starts with `%PDF-` instead of trusting the extension.
         if not raw_bytes.lstrip().startswith(_PDF_MAGIC):
             raise DocumentParseError(
                 "Invalid PDF signature: file content does not match PDF format."
             )
+        # Run synchronous pypdf parsing in a worker thread so the async event loop stays responsive.
         pages = await asyncio.to_thread(_extract_pdf_pages, raw_bytes, max_pdf_pages)
     else:
         raw_text = _extract_plain_text(raw_bytes)
@@ -84,8 +84,25 @@ async def extract_and_sanitize_upload(
     )
 
 
+async def _read_upload_bounded(file: UploadFile, max_size_mb: int) -> bytes:
+    """Read an UploadFile in 1 MiB chunks, aborting early if `max_size_mb` is exceeded."""
+    max_bytes = max_size_mb * 1024 * 1024
+    chunks: list[bytes] = []
+    total_read = 0
+
+    while chunk := await file.read(_READ_CHUNK_BYTES):
+        total_read += len(chunk)
+        if total_read > max_bytes:
+            raise PayloadTooLargeError(
+                f"File exceeds maximum allowed size of {max_size_mb} MB."
+            )
+        chunks.append(chunk)
+
+    return b"".join(chunks)
+
+
 def _extract_pdf_pages(raw_bytes: bytes, max_pdf_pages: int) -> list[DocumentPage]:
-    """Extract sanitized text per page from a PDF byte stream (runs in worker thread)."""
+    """Extract sanitized text per page from PDF bytes (runs in a worker thread)."""
     try:
         reader = PdfReader(BytesIO(raw_bytes))
     except PdfReadError as exc:

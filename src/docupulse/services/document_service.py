@@ -30,7 +30,14 @@ from docupulse.services.retrieval import HybridRetrievalService
 
 
 class DocumentService:
-    """Application service orchestrating ingestion, RAG indexing, auditing, and Q&A."""
+    """Application service orchestrating document ingestion, RAG indexing, auditing, and Q&A.
+
+    WHAT: Coordinates parsing, chunking, embedding, Gemini auditing, hybrid
+    retrieval, Markdown/JSON export, and tenant-isolated database persistence.
+    WHY: Keeping orchestration here keeps FastAPI route handlers (`api/routes/documents.py`)
+    thin and easy to understand.
+    CONNECTION: Instantiated per request by `get_document_service()` in `api/dependencies.py`.
+    """
 
     def __init__(
         self,
@@ -47,10 +54,31 @@ class DocumentService:
         self._chunk_repo = ChunkRepository(session)
         self._qa_repo = QaRepository(session)
 
+    async def _get_owned_document(
+        self, document_id: str, owner_id: str
+    ) -> DocumentRecord:
+        """Fetch a document owned by `owner_id` or raise `DocumentNotFoundError`."""
+        record = await self._doc_repo.get_by_id_and_owner(document_id, owner_id)
+        if record is None:
+            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+        return record
+
+    @staticmethod
+    def build_export_filename(original_filename: str, extension: str) -> str:
+        """Build a clean download filename (e.g., `contract.pdf` -> `contract_audit.md`)."""
+        stem = original_filename.rsplit(".", 1)[0]
+        return f"{stem}_audit.{extension}"
+
     async def audit_and_index_document(
         self, file: UploadFile, owner_id: str
     ) -> AuditAnalysisResponse:
-        """Ingest, chunk, embed, audit, and persist a document atomically."""
+        """Ingest, chunk, embed, audit, and persist a document in one transaction.
+
+        HOW: Runs all expensive steps (parsing, chunking, embeddings, Gemini audit)
+        before writing to the database. Both the `DocumentRecord` and all
+        `DocumentChunkRecord` rows are committed together atomically so a failed
+        AI call never leaves half-indexed data in the database.
+        """
         ingested = await extract_and_sanitize_upload(
             file=file,
             max_size_mb=self._settings.max_upload_size_mb,
@@ -111,10 +139,8 @@ class DocumentService:
     async def get_document(
         self, document_id: str, owner_id: str
     ) -> StoredDocumentResponse:
-        record = await self._doc_repo.get_by_id_and_owner(document_id, owner_id)
-        if record is None:
-            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
-
+        """Retrieve a saved document audit owned by `owner_id`."""
+        record = await self._get_owned_document(document_id, owner_id)
         analysis = AuditAnalysisResponse.model_validate_json(record.audit_report_json)
         stored_data = analysis.model_dump()
         stored_data.update(
@@ -132,6 +158,7 @@ class DocumentService:
         search_query: str | None = None,
         document_type: str | None = None,
     ) -> PaginatedDocumentList:
+        """List a user's audited documents with optional search and pagination."""
         total, records = await self._doc_repo.list_by_owner(
             owner_id=owner_id,
             skip=skip,
@@ -163,9 +190,8 @@ class DocumentService:
     async def ask_rag_question(
         self, document_id: str, owner_id: str, question: str
     ) -> DocumentQuestionResponse:
-        record = await self._doc_repo.get_by_id_and_owner(document_id, owner_id)
-        if record is None:
-            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+        """Run hybrid RAG retrieval + Gemini Q&A and persist the exchange."""
+        record = await self._get_owned_document(document_id, owner_id)
 
         retriever = HybridRetrievalService(self._chunk_repo, self._embeddings)
         retrieved = await retriever.retrieve(
@@ -212,11 +238,10 @@ class DocumentService:
     async def get_qa_history(
         self, document_id: str, owner_id: str
     ) -> list[DocumentQuestionResponse]:
-        record = await self._doc_repo.get_by_id_and_owner(document_id, owner_id)
-        if record is None:
-            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
-
+        """Return all saved Q&A exchanges for a document owned by `owner_id`."""
+        record = await self._get_owned_document(document_id, owner_id)
         rows = await self._qa_repo.list_by_document(document_id, owner_id)
+
         return [
             DocumentQuestionResponse(
                 qa_id=row.id,
@@ -251,6 +276,7 @@ class DocumentService:
     async def export_document_markdown(
         self, document_id: str, owner_id: str
     ) -> tuple[str, str]:
+        """Render a stored audit report as a downloadable Markdown string."""
         doc = await self.get_document(document_id, owner_id)
         lines = [
             f"# DocuPulse Audit Report: {doc.filename}",
@@ -286,12 +312,11 @@ class DocumentService:
             [f"- {item}" for item in doc.report.missing_clauses]
             or ["- None identified."]
         )
-        safe_name = doc.filename.rsplit(".", 1)[0] + "_audit.md"
+        safe_name = self.build_export_filename(doc.filename, "md")
         return safe_name, "\n".join(lines)
 
     async def delete_document(self, document_id: str, owner_id: str) -> None:
-        record = await self._doc_repo.get_by_id_and_owner(document_id, owner_id)
-        if record is None:
-            raise DocumentNotFoundError(f"Document '{document_id}' not found.")
+        """Delete a document (and cascade-delete its chunks and Q&A history)."""
+        record = await self._get_owned_document(document_id, owner_id)
         await self._doc_repo.delete(record)
         await self._session.commit()

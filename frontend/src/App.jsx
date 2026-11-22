@@ -8,6 +8,15 @@ import UploadPanel from './components/UploadPanel.jsx'
 
 const PAGE_SIZE = 10
 
+/**
+ * Root workspace component for DocuPulse.
+ *
+ * WHAT: Manages authentication state, document history pagination/search,
+ * active document selection, file uploads, and RAG Q&A exchanges.
+ * CONNECTION: Talks to the FastAPI backend via `api` (`./api/client.js`) and
+ * passes state/callbacks down to `AuthPanel`, `UploadPanel`, `HistoryList`,
+ * `AuditReportView`, and `GroundedQaPanel`.
+ */
 function App() {
   const [user, setUser] = useState(null)
   const [authChecked, setAuthChecked] = useState(false)
@@ -27,9 +36,12 @@ function App() {
   const [error, setError] = useState('')
   const [apiStatus, setApiStatus] = useState('checking')
   const [modelName, setModelName] = useState('')
+
+  // Monotonic counter preventing stale async responses from overwriting a newer
+  // document selection if the user clicks two documents in quick succession.
   const selectRequestRef = useRef(0)
 
-  const refreshHistory = useCallback(async (nextSkip = skip, nextQuery = searchQuery) => {
+  const refreshHistory = useCallback(async (nextSkip, nextQuery) => {
     setIsLoadingHistory(true)
     try {
       const history = await api.listDocuments({ skip: nextSkip, limit: PAGE_SIZE, q: nextQuery })
@@ -41,8 +53,9 @@ function App() {
     } finally {
       setIsLoadingHistory(false)
     }
-  }, [skip, searchQuery])
+  }, [])
 
+  // On initial mount, check backend health and restore any saved JWT session.
   useEffect(() => {
     api.health()
       .then((health) => {
@@ -62,10 +75,11 @@ function App() {
       .finally(() => setAuthChecked(true))
   }, [])
 
+  // Reload document history from page 1 whenever the user logs in or changes search.
   useEffect(() => {
     if (!user) return
     refreshHistory(0, searchQuery)
-  }, [user, searchQuery]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [user, searchQuery, refreshHistory])
 
   async function handleAuthenticate(mode, payload) {
     setAuthError('')
@@ -144,6 +158,7 @@ function App() {
         setSelectedDocumentId(null)
         setQaHistory([])
       }
+      // Step back one page if the user just deleted the last item on the current page.
       const nextSkip = documents.length === 1 && skip > 0 ? Math.max(0, skip - PAGE_SIZE) : skip
       await refreshHistory(nextSkip, searchQuery)
     } catch (requestError) {

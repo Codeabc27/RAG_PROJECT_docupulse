@@ -8,7 +8,14 @@ from docupulse.core.database import Base
 
 
 class UserRecord(Base):
-    """Registered user account for tenant-isolated document auditing."""
+    """Registered user account for tenant-isolated document auditing.
+
+    WHAT: Maps to the `users` database table.
+    WHY: Every document and Q&A message is owned by a `UserRecord.id` so
+    users can never read or delete each other's files.
+    CONNECTION: Queried by `UserRepository` (`repositories/user_repo.py`) and
+    referenced by foreign keys on `documents` and `qa_messages`.
+    """
 
     __tablename__ = "users"
 

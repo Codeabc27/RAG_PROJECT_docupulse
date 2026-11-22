@@ -42,6 +42,7 @@ src/docupulse/services/embeddings.py
 src/docupulse/services/llm.py
 src/docupulse/services/parser.py
 src/docupulse/services/retrieval.py
+src/docupulse/services/retry.py
 tests/test_auth_api.py
 tests/test_chunker_and_retrieval.py
 tests/test_config.py

@@ -11,7 +11,7 @@ router = APIRouter(tags=["System"])
 
 @router.get("/health", response_model=HealthResponse)
 async def health_check(settings: Settings = Depends(get_settings)) -> HealthResponse:
-    """Liveness probe verifying the API process is running."""
+    """Liveness probe verifying the FastAPI process is alive."""
     return HealthResponse(
         status="ok",
         app_name=settings.app_name,
@@ -27,7 +27,11 @@ async def readiness_check(
     settings: Settings = Depends(get_settings),
     session: AsyncSession = Depends(get_db_session),
 ) -> HealthResponse:
-    """Readiness probe verifying database connectivity."""
+    """Readiness probe verifying the database responds to a `SELECT 1` query.
+
+    WHY: Docker Compose, Nginx, and the React frontend call `/health/ready`
+    to confirm both the API server and its database are ready for traffic.
+    """
     try:
         await session.execute(text("SELECT 1"))
         db_status = "ok"
